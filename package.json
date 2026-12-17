@@ -1,0 +1,10 @@
+{
+  "name": "labyrinthe-relay",
+  "version": "1.0.0",
+  "description": "Relais de salons pour le jeu Mouvance.",
+  "main": "server.js",
+  "scripts": { "start": "node server.js" },
+  "engines": { "node": ">=18" },
+  "dependencies": { "ws": "^8.18.0" },
+  "license": "MIT"
+}
