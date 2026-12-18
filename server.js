@@ -16,12 +16,14 @@ const MAX_PLAYERS_LIMIT = 16;                          // plafond, quoi que dema
 const MAX_MESSAGE = 1 << 20;                           // 1 Mo par message
 const MAX_BYTES_PER_SEC = parseInt(process.env.MAX_BYTES_PER_SEC || String(600 * 1024), 10); // par connexion
 const PING_EVERY_MS = 20000;
+const MAX_UNRELIABLE_BACKLOG = 20 * 1024;              // octets en attente par destinataire : au-delà, on jette voix et positions (périmées)
+const T_RELIABLE = 2;
 const ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";   // sans 0, O, 1, I (dictée facile)
 const T_DATA = 1;
 
 /** code -> { host, clients: Map(id -> ws), nextId, max, refuse, created } */
 const rooms = new Map();
-const stats = { started: Date.now(), roomsCreated: 0, joins: 0, bytes: 0, packets: 0 };
+const stats = { started: Date.now(), roomsCreated: 0, joins: 0, bytes: 0, packets: 0, dropped: 0 };
 
 function newCode() {
   for (let attempt = 0; attempt < 50; attempt++) {
@@ -102,6 +104,10 @@ function handleText(ws, text) {
       sendJson(room.host, { t: "peer_joined", id });
       break;
     }
+    case "ping": {
+      sendJson(ws, { t: "pong", n: msg.n });
+      break;
+    }
     case "refuse": {
       const room = ws.room && rooms.get(ws.room);
       if (room && ws.peerId === 1) room.refuse = !!msg.v;
@@ -131,14 +137,20 @@ function handleData(ws, buf) {
   const everyone = [room.host, ...room.clients.values()];
   if (target > 0) {
     const dest = target === 1 ? room.host : room.clients.get(target);
-    if (dest && dest !== ws && dest.readyState === dest.OPEN) dest.send(out, { binary: true });
+    if (dest && dest !== ws && dest.readyState === dest.OPEN) deliver(dest, out, mode);
   } else {
     const excluded = target < 0 ? -target : 0;
     for (const dest of everyone) {
       if (dest === ws || dest.peerId === excluded || dest.readyState !== dest.OPEN) continue;
-      dest.send(out, { binary: true });
+      deliver(dest, out, mode);
     }
   }
+}
+
+// Un destinataire lent (connexion qui rame) : on n'empile pas la voix derrière, elle arriverait des secondes trop tard.
+function deliver(dest, out, mode) {
+  if (mode !== T_RELIABLE && dest.bufferedAmount > MAX_UNRELIABLE_BACKLOG) { stats.dropped++; return; }
+  dest.send(out, { binary: true, compress: false });
 }
 
 const server = http.createServer((req, res) => {
@@ -155,6 +167,7 @@ const wss = new WebSocketServer({ server, maxPayload: MAX_MESSAGE, perMessageDef
 
 wss.on("connection", (ws) => {
   ws.isAlive = true;
+  if (ws._socket && ws._socket.setNoDelay) ws._socket.setNoDelay(true);   // pas d'attente avant d'envoyer les petits paquets
   ws.room = null;
   ws.peerId = 0;
   ws.windowStart = Date.now();
