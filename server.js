@@ -15,7 +15,8 @@ const MAX_ROOMS = parseInt(process.env.MAX_ROOMS || "500", 10);
 const MAX_PLAYERS_LIMIT = 16;                          // plafond, quoi que demande l'hôte
 const MAX_MESSAGE = 1 << 20;                           // 1 Mo par message
 const MAX_BYTES_PER_SEC = parseInt(process.env.MAX_BYTES_PER_SEC || String(600 * 1024), 10); // par connexion
-const PING_EVERY_MS = 20000;
+const PING_EVERY_MS = 5000;                            // ping de maintien (et mesure de la latence de chaque joueur, affichée dans la liste des salons)
+const MAX_LISTED = 30;                                 // salons montrés dans la liste
 const MAX_UNRELIABLE_BACKLOG = 20 * 1024;              // octets en attente par destinataire : au-delà, on jette voix et positions (périmées)
 const T_RELIABLE = 2;
 const ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";   // sans 0, O, 1, I (dictée facile)
@@ -33,6 +34,32 @@ function newCode() {
     if (!rooms.has(code)) return code;
   }
   return null;
+}
+
+/** Nom affiché dans la liste : propre, court, jamais vide. */
+function cleanName(raw) {
+  const t = String(raw == null ? "" : raw).replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim().slice(0, 20);
+  return t || "Joueur";
+}
+
+/** Les salons ouverts aux nouveaux joueurs (pas ceux dont la partie a commencé), les plus récents d'abord. */
+function listRooms() {
+  const out = [];
+  for (const [code, room] of rooms) {
+    if (room.refuse) continue;
+    const players = room.clients.size + 1;
+    out.push({
+      code,
+      name: room.name,
+      players,
+      max: room.max,
+      full: players >= room.max,
+      rtt: room.host.rtt >= 0 ? room.host.rtt : -1,   // latence de l'hôte jusqu'au relais (ms)
+      created: room.created,
+    });
+  }
+  out.sort((a, b) => b.created - a.created);
+  return out.slice(0, MAX_LISTED).map(({ created, ...rest }) => rest);
 }
 
 function sendJson(ws, obj) {
@@ -83,7 +110,7 @@ function handleText(ws, text) {
       const code = newCode();
       if (!code) { sendJson(ws, { t: "error", m: "Impossible de créer un salon." }); return; }
       const max = Math.max(2, Math.min(MAX_PLAYERS_LIMIT, parseInt(msg.max || "8", 10) || 8));
-      rooms.set(code, { host: ws, clients: new Map(), nextId: 2, max, refuse: false, created: Date.now() });
+      rooms.set(code, { host: ws, name: cleanName(msg.name), clients: new Map(), nextId: 2, max, refuse: false, created: Date.now() });
       ws.room = code; ws.peerId = 1;
       stats.roomsCreated++;
       sendJson(ws, { t: "hosted", code, id: 1 });
@@ -106,6 +133,16 @@ function handleText(ws, text) {
     }
     case "ping": {
       sendJson(ws, { t: "pong", n: msg.n });
+      break;
+    }
+    case "list": {
+      // Liste des salons ouverts ; `n` est renvoyé tel quel pour que le joueur mesure son propre ping.
+      sendJson(ws, { t: "rooms", n: msg.n, rooms: listRooms() });
+      break;
+    }
+    case "name": {
+      const room = ws.room && rooms.get(ws.room);
+      if (room && ws.peerId === 1) room.name = cleanName(msg.name);
       break;
     }
     case "refuse": {
@@ -167,12 +204,14 @@ const wss = new WebSocketServer({ server, maxPayload: MAX_MESSAGE, perMessageDef
 
 wss.on("connection", (ws) => {
   ws.isAlive = true;
+  ws.rtt = -1;
+  ws.pingSent = 0;
   if (ws._socket && ws._socket.setNoDelay) ws._socket.setNoDelay(true);   // pas d'attente avant d'envoyer les petits paquets
   ws.room = null;
   ws.peerId = 0;
   ws.windowStart = Date.now();
   ws.windowBytes = 0;
-  ws.on("pong", () => { ws.isAlive = true; });
+  ws.on("pong", () => { ws.isAlive = true; if (ws.pingSent) ws.rtt = Date.now() - ws.pingSent; });
   ws.on("message", (data, isBinary) => {
     // Limite de débit par connexion (protège le relais d'un client qui inonde).
     const now = Date.now();
@@ -191,6 +230,7 @@ const pinger = setInterval(() => {
   for (const ws of wss.clients) {
     if (!ws.isAlive) { ws.terminate(); continue; }
     ws.isAlive = false;
+    ws.pingSent = Date.now();
     ws.ping();
   }
 }, PING_EVERY_MS);
